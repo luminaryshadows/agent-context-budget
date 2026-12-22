@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
-from typing import TextIO
+from typing import NoReturn, TextIO
 
 from . import __version__
 from .formatters import format_json, format_text, sanitize_text_value
@@ -34,8 +34,19 @@ def _write_safe(stream: TextIO, text: str) -> None:
         stream.write(encoded)
 
 
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that sanitizes and bounds error messages before writing to stderr."""
+
+    def error(self, message: str) -> NoReturn:
+        sanitized = sanitize_text_value(message)
+        if len(sanitized) > 300:
+            sanitized = sanitized[:297] + "..."
+        _write_safe(sys.stderr, f"Error: {sanitized}\n")
+        raise SystemExit(2)
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SafeArgumentParser(
         prog="agent-context-budget",
         description="Analyze agent instruction context budgets from Git tree metadata.",
     )
@@ -153,10 +164,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             _write_safe(sys.stderr, f"Error: Unknown command {args.command!r}\n")
             return 2
+        rendered = format_json(report) if args.format == "json" else format_text(report)
     except (ValidationError, GitError) as exc:
         _write_safe(sys.stderr, f"Error: {sanitize_text_value(str(exc))}\n")
         return 2
 
-    rendered = format_json(report) if args.format == "json" else format_text(report)
     _write_safe(sys.stdout, rendered)
     return int(report["exit_code"])

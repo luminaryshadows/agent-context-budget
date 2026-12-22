@@ -9,16 +9,19 @@ In repositories that use nested `AGENTS.md` and `AGENTS.override.md` files, inst
 ## Key Properties
 
 - **Python 3.11+ stdlib-only**: Zero third-party runtime or test dependencies.
-- **Metadata-only**: Reads ONLY Git tree metadata (`git ls-tree -r -l -z --full-tree` and `git rev-parse --verify`).
+- **Metadata-only inspection**: Evaluates Git tree metadata (`git ls-tree -r -l -z --full-tree` and `git rev-parse --verify`) without reading blob file contents (Git itself still reads repo-local `.git/config` and alternates; see Trust assumptions below).
 - **Never reads or outputs file contents**: Only file paths, object modes/types, and byte sizes are inspected.
 - **Safe by construction**: Never follows symlinks or submodules, invokes Git with `shell=False` and `--no-lazy-fetch`, disables interactive auth (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), and sanitizes inherited Git environment variables.
 
 ## Git & Offline / Partial-Clone Requirements
 
-- Requires modern Git supporting global `--no-lazy-fetch` (Git 2.47+), `--full-tree`, and `--end-of-options`.
-- Every Git command runs with `--no-lazy-fetch` and a sanitized Git environment (ignoring inherited `GIT_DIR`, `GIT_WORK_TREE`, index/object/config overrides).
+- Requires modern Git supporting `--no-lazy-fetch` (Git 2.47+), `--no-replace-objects`, `--full-tree`, and `--end-of-options`.
+- `resolve_git_executable` locates `git.exe` (Windows) or `git` (POSIX) strictly from explicit absolute `PATH` entries (rejecting relative `PATH`, CWD lookup, Windows UNC paths, and non-`.exe` binaries).
+- Every Git command runs with `--no-lazy-fetch`, `--no-replace-objects`, `--no-pager`, `-c protocol.allow=never`, `-c core.fsmonitor=false`, `-c credential.helper=`, and a case-insensitively sanitized environment (stripping inherited `GIT_*`, `GCM_*`, and `SSH_ASKPASS*`).
 - In partial or promisor clones where required blob size metadata is missing—or on older Git versions without `--no-lazy-fetch`—the tool fails closed with exit code `2` rather than triggering network fetches.
 - `--repo PATH` may point to the repository root or any nested subdirectory; `git ls-tree --full-tree` always audits the full repository tree from root.
+- **Resource & time bounds**: Enforces bounded stream, preflight, per-tree prefix, and serialized-report ceilings (not a global absolute process RAM guarantee): fails closed on timeouts (`30.0s` direct-child `proc.wait` + `proc.kill`, which cannot guarantee termination of arbitrary detached descendant processes), oversized Git stdout (`32 MiB`) or stderr (`64 KiB`), stream read errors or incomplete/unfinished readers, oversized refs (`1024` bytes), path length/depth (`4096` bytes / `128` segments), raw input paths (`20,000` / `4 MiB`), tree entries/dirs (`250,000`), per-tree directory-prefix bytes (`32 MiB`), report targets (`10,000`), aggregate ancestor slots (`200,000`), aggregate prefix bytes (`16 MiB`), and serialized report output (`64 MiB`, enforced incrementally during JSON `iterencode` and text line generation before emitting output).
+- **Trust assumptions**: Trusts the host OS, Python runtime, executables in explicit absolute `PATH` directories, and the target `.git/` directory itself (Git necessarily reads repo-local `.git/config` and `.git/objects/info/alternates`). Do not run against untrusted `.git/` directories without OS/container isolation. See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ## Usage
 
@@ -104,6 +107,7 @@ agent-context-budget compare --base main --head feature --budget 32768 --path sr
 
 - **Strict path & ref validation**: `--path` rejects traversal (`..`), absolute/UNC/drive paths (including normalized forms like `./C:/foo`), and `NUL`/`CR`/`LF` control characters; other control/nonprintable characters in paths or Git tree entries are safely escaped in text output (and ASCII-escaped in JSON) while valid printable Unicode remains readable. Refs reject leading `-`, whitespace, control/nonprintable characters, colon revision syntax (`HEAD:subdir`, `:0:file`), and invalid object IDs.
 - **Tree-entry safety & metadata sensitivity**: Ignores symlinks and submodules (gitlinks), and never reads or prints file contents. Note that metadata reports still contain **paths, refs, and Git object IDs (OIDs)**, which may themselves be sensitive.
+- **Generic bounded error diagnostics**: Git errors are mapped to fixed, bounded generic messages without echoing raw Git stderr (preventing credential, URL, or local path leaks).
 - **Output safety**:
   - Text output escapes control and nonprintable Unicode characters (LF, CR, tab, ESC, C0/C1, bidi, separators) to prevent terminal or CI log injection while keeping valid Unicode readable.
   - JSON output uses `ensure_ascii=True` so invalid UTF-8 paths (decoded via `surrogateescape`) remain lossless and reversible via `\udcXX` escapes.
@@ -117,6 +121,8 @@ agent-context-budget compare --base main --head feature --budget 32768 --path sr
 | `2` | Invocation, argument validation, or Git error. |
 
 ## Running Tests
+
+Run the stdlib `unittest` suite (currently 53 tests):
 
 ```bash
 python -m unittest discover -s tests -v

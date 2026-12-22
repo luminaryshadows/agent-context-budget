@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from tests.helpers import TempGitRepo, call_cli_main, parse_json_output
+from tests.helpers import FakePopen, TempGitRepo, call_cli_main, parse_json_output
 
 
 class TestCheckCommand(unittest.TestCase):
@@ -417,15 +417,15 @@ class TestCheckCommand(unittest.TestCase):
             ]
         )
 
-        def fake_run(cmd, **_kwargs):
+        def fake_popen(cmd, **_kwargs):
             if "rev-parse" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{fake_oid}\n".encode("ascii"), stderr=b"")
+                return FakePopen(stdout=f"{fake_oid}\n".encode("ascii"))
             if "ls-tree" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout=ls_tree_payload, stderr=b"")
+                return FakePopen(stdout=ls_tree_payload)
             raise AssertionError(f"Unexpected git command: {cmd}")
 
         with TempGitRepo() as repo:
-            with patch("agent_context_budget.git_tree.subprocess.run", side_effect=fake_run):
+            with patch("agent_context_budget.git_tree.subprocess.Popen", side_effect=fake_popen):
                 # 1. Control/bidi chars escaped in text, valid Unicode stays readable
                 code_txt, out_txt, err_txt = call_cli_main(
                     [

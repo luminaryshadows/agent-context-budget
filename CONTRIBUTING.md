@@ -23,8 +23,8 @@ All contributions must preserve the following invariants:
 1. **Zero dependencies / stdlib-only**: Do not add third-party runtime or test dependencies. Everything must run using Python 3.11+ standard library modules.
 2. **Metadata-only security invariant**:
    - Never read or output Git blob/file contents (only `git ls-tree -r -l -z --full-tree` and `git rev-parse --verify` metadata).
-   - Always invoke Git with `--no-lazy-fetch`, `shell=False` (explicit argument lists), and sanitized Git environment variables.
-   - Never follow symlinks or submodules.
+   - Always invoke Git via `resolve_git_executable` with `--no-lazy-fetch`, `shell=False`, `stdin=subprocess.DEVNULL`, and case-insensitively sanitized Git environment variables.
+   - Never follow symlinks or submodules, and preserve all fail-closed resource/time bounds and generic error diagnostics (see [SECURITY.md](SECURITY.md)).
    - Strictly validate refs (reject leading `-`, unknown refs) and paths (reject `..`, absolute, UNC, and drive-prefixed paths).
 3. **Cross-platform compatibility**: Code and tests must work cleanly on Windows, Linux, and macOS (handling path normalization and Git behavior consistently).
 

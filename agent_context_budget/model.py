@@ -6,6 +6,14 @@ import posixpath
 from typing import Any
 
 from .git_tree import (
+    MAX_RAW_PATHS,
+    MAX_REPORT_ANCESTOR_SLOTS,
+    MAX_REPORT_PREFIX_BYTES,
+    MAX_REPORT_TARGETS,
+    MAX_TOTAL_INPUT_PATH_BYTES,
+    MAX_TREE_DIRS,
+    MAX_TREE_DIR_PREFIX_BYTES,
+    GitError,
     TreeEntry,
     ValidationError,
     read_tree,
@@ -24,8 +32,8 @@ MODEL_INFO: dict[str, Any] = {
     "follows_symlinks": False,
     "follows_submodules": False,
     "caveats": [
-        "Uses only Git tree metadata (git --no-lazy-fetch ls-tree -r -l -z --full-tree) and never reads file contents.",
-        "Excludes user/global configuration, untracked files, and files outside the Git tree; fails closed if promisor/partial-clone blob sizes are missing.",
+        "Uses only Git tree metadata (git --no-lazy-fetch --no-replace-objects ls-tree -r -l -z --full-tree) and never reads blob file contents.",
+        "Git necessarily reads repo-local .git/config and .git/objects/info/alternates; untrusted .git directories are outside the trust boundary. Excludes user/global config, untracked files, and fails closed if promisor blob sizes are missing.",
         "Conservative byte-budget approximation with no vendor-runtime parity guarantees.",
     ],
 }
@@ -40,17 +48,86 @@ def validate_budget(budget_bytes: int) -> int:
     return budget_bytes
 
 
+def _conservative_unicode_bytes(text: str) -> int:
+    if not text:
+        return 0
+    max_cp = ord(max(text))
+    char_width = 1 if max_cp <= 0xFF else (2 if max_cp <= 0xFFFF else 4)
+    py_bytes = len(text) * char_width
+    utf8_bytes = len(text.encode("utf-8", errors="surrogateescape"))
+    return max(py_bytes, utf8_bytes)
+
+
 def collect_tree_dirs(tree: dict[str, TreeEntry]) -> set[str]:
     """Collect all parent directories that contain entries in ``tree``."""
     dirs: set[str] = {"."}
+    total_prefix_bytes = _conservative_unicode_bytes(".")
+    if total_prefix_bytes > MAX_TREE_DIR_PREFIX_BYTES:
+        raise GitError("Git tree directory prefix allocation exceeds maximum allowed byte limit.")
+
     for entry_path in tree:
         parent = posixpath.dirname(entry_path)
         while parent:
             if parent in dirs:
                 break
+            if len(dirs) >= MAX_TREE_DIRS:
+                raise GitError("Git tree exceeds maximum supported directory count.")
+            charge = _conservative_unicode_bytes(parent)
+            if total_prefix_bytes + charge > MAX_TREE_DIR_PREFIX_BYTES:
+                raise GitError(
+                    "Git tree directory prefix allocation exceeds maximum allowed byte limit."
+                )
             dirs.add(parent)
-            parent = posixpath.dirname(parent)
+            total_prefix_bytes += charge
+            next_parent = posixpath.dirname(parent)
+            if next_parent == parent:
+                break
+            parent = next_parent
     return dirs
+
+
+def _resolve_scope_dir_only(
+    norm_path: str,
+    is_explicit_dir: bool,
+    tree: dict[str, TreeEntry],
+    tree_dirs: set[str],
+) -> str:
+    if norm_path == ".":
+        return "."
+    if (is_explicit_dir or norm_path in tree_dirs) and norm_path not in tree:
+        return norm_path
+    parent = posixpath.dirname(norm_path)
+    return parent if parent else "."
+
+
+def _estimate_scope_allocation(scope_dir: str) -> tuple[int, int]:
+    if scope_dir == ".":
+        return (1, 1)
+    parts = scope_dir.split("/")
+    depth = len(parts)
+    slots = depth + 1
+    seg_lens = [len(p.encode("utf-8", errors="surrogateescape")) for p in parts]
+    prefix_bytes = 1 + (depth * (depth - 1)) // 2 + sum((depth - i) * seg_lens[i] for i in range(depth))
+    return (slots, prefix_bytes)
+
+
+def _validate_raw_path_list(raw_paths: list[str]) -> None:
+    if len(raw_paths) > MAX_RAW_PATHS:
+        raise ValidationError(
+            f"Input path count exceeds maximum allowed limit ({MAX_RAW_PATHS})."
+        )
+    total_bytes = 0
+    for raw in raw_paths:
+        if not isinstance(raw, str):
+            raise ValidationError("Path must be a non-empty string.")
+        try:
+            total_bytes += len(raw.encode("utf-8", errors="surrogateescape"))
+        except UnicodeEncodeError as exc:
+            raise ValidationError("Path contains invalid Unicode surrogate characters.") from exc
+        if total_bytes > MAX_TOTAL_INPUT_PATH_BYTES:
+            raise ValidationError(
+                f"Total input path bytes exceed maximum allowed limit ({MAX_TOTAL_INPUT_PATH_BYTES})."
+            )
 
 
 def _ancestor_dirs(scope_dir: str) -> list[str]:
@@ -236,11 +313,29 @@ def evaluate_check(
     repo_path = validate_repo_dir(repo)
     validated_ref = validate_ref(ref)
     validated_budget = validate_budget(budget_bytes)
+    if raw_paths:
+        _validate_raw_path_list(raw_paths)
     target_paths = _dedupe_normalized_paths(raw_paths if raw_paths else ["."])
+    if len(target_paths) > MAX_REPORT_TARGETS:
+        raise ValidationError(
+            f"Target path count exceeds maximum allowed limit ({MAX_REPORT_TARGETS})."
+        )
 
     tree_oid = resolve_tree_oid(repo_path, validated_ref)
     tree = read_tree(repo_path, tree_oid)
     tree_dirs = collect_tree_dirs(tree)
+
+    total_slots = 0
+    total_prefix_bytes = 0
+    for norm_path, is_explicit_dir in target_paths:
+        scope_dir = _resolve_scope_dir_only(norm_path, is_explicit_dir, tree, tree_dirs)
+        slots, prefix_bytes = _estimate_scope_allocation(scope_dir)
+        total_slots += slots
+        total_prefix_bytes += prefix_bytes + len(norm_path.encode("utf-8", errors="surrogateescape"))
+        if total_slots > MAX_REPORT_ANCESTOR_SLOTS or total_prefix_bytes > MAX_REPORT_PREFIX_BYTES:
+            raise ValidationError(
+                "Report ancestor allocation exceeds maximum allowed budget limits."
+            )
 
     results = [
         evaluate_path_in_tree(norm_path, is_explicit_dir, tree, tree_dirs, validated_budget)
@@ -275,11 +370,14 @@ def evaluate_check(
 def _is_dir_or_descendant(file_dir: str, ancestor_dirs: set[str]) -> bool:
     if "." in ancestor_dirs:
         return True
-    if file_dir in ancestor_dirs:
-        return True
-    for anc in ancestor_dirs:
-        if file_dir.startswith(f"{anc}/"):
+    cur = file_dir
+    while cur:
+        if cur in ancestor_dirs:
             return True
+        next_cur = posixpath.dirname(cur)
+        if next_cur == cur:
+            break
+        cur = next_cur
     return False
 
 
@@ -328,7 +426,13 @@ def evaluate_compare(
     validated_base = validate_ref(base_ref)
     validated_head = validate_ref(head_ref)
     validated_budget = validate_budget(budget_bytes)
+    if raw_paths:
+        _validate_raw_path_list(raw_paths)
     explicit_targets = _dedupe_normalized_paths(raw_paths) if raw_paths else None
+    if explicit_targets is not None and len(explicit_targets) > MAX_REPORT_TARGETS:
+        raise ValidationError(
+            f"Target path count exceeds maximum allowed limit ({MAX_REPORT_TARGETS})."
+        )
 
     base_tree_oid = resolve_tree_oid(repo_path, validated_base)
     head_tree_oid = resolve_tree_oid(repo_path, validated_head)
@@ -385,6 +489,29 @@ def evaluate_compare(
         combined.sort(key=lambda item: item[0])
         for path, reason in combined:
             selected_targets.append((path, False, reason))
+
+    if len(selected_targets) > MAX_REPORT_TARGETS:
+        raise ValidationError(
+            f"Target path count exceeds maximum allowed limit ({MAX_REPORT_TARGETS})."
+        )
+
+    total_slots = 0
+    total_prefix_bytes = 0
+    for norm_path, is_explicit_dir, _ in selected_targets:
+        base_scope_dir = _resolve_scope_dir_only(norm_path, is_explicit_dir, base_tree, base_dirs)
+        head_scope_dir = _resolve_scope_dir_only(norm_path, is_explicit_dir, head_tree, head_dirs)
+        base_slots, base_prefix = _estimate_scope_allocation(base_scope_dir)
+        head_slots, head_prefix = _estimate_scope_allocation(head_scope_dir)
+        total_slots += base_slots + head_slots
+        total_prefix_bytes += (
+            base_prefix
+            + head_prefix
+            + len(norm_path.encode("utf-8", errors="surrogateescape"))
+        )
+        if total_slots > MAX_REPORT_ANCESTOR_SLOTS or total_prefix_bytes > MAX_REPORT_PREFIX_BYTES:
+            raise ValidationError(
+                "Report ancestor allocation exceeds maximum allowed budget limits."
+            )
 
     results: list[dict[str, Any]] = []
     for norm_path, is_explicit_dir, selection_reason in selected_targets:

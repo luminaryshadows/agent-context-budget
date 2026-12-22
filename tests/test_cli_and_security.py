@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.helpers import (
+    FakePopen,
     TempGitRepo,
     call_cli_main,
     parse_json_output,
@@ -157,7 +158,7 @@ class TestCliValidationAndSecurity(unittest.TestCase):
 
     def test_compare_explicit_invalid_path_fails_before_git(self) -> None:
         with TempGitRepo() as repo:
-            with patch("agent_context_budget.git_tree.subprocess.run") as mock_run:
+            with patch("agent_context_budget.git_tree.subprocess.Popen") as mock_popen:
                 code, _stdout, stderr = call_cli_main(
                     [
                         "compare",
@@ -173,7 +174,7 @@ class TestCliValidationAndSecurity(unittest.TestCase):
                 )
                 self.assertEqual(code, 2)
                 self.assertTrue(stderr.strip())
-                mock_run.assert_not_called()
+                mock_popen.assert_not_called()
 
     def test_git_invocations_use_no_lazy_fetch_and_sanitized_env(self) -> None:
         with TempGitRepo() as repo:
@@ -182,11 +183,11 @@ class TestCliValidationAndSecurity(unittest.TestCase):
             repo.commit("init")
 
             recorded_calls: list[tuple[list[str], dict[str, str]]] = []
-            real_run = subprocess.run
+            real_popen = subprocess.Popen
 
-            def spy_run(cmd, **kwargs):
+            def spy_popen(cmd, **kwargs):
                 recorded_calls.append((list(cmd), dict(kwargs.get("env") or {})))
-                return real_run(cmd, **kwargs)
+                return real_popen(cmd, **kwargs)
 
             poisoned_env = {
                 "GIT_DIR": "/nonexistent/gitdir",
@@ -201,7 +202,7 @@ class TestCliValidationAndSecurity(unittest.TestCase):
                 "GIT_CEILING_DIRECTORIES": "/tmp",
             }
             with patch.dict(os.environ, poisoned_env, clear=False):
-                with patch("agent_context_budget.git_tree.subprocess.run", side_effect=spy_run):
+                with patch("agent_context_budget.git_tree.subprocess.Popen", side_effect=spy_popen):
                     code, _stdout, stderr = call_cli_main(
                         ["check", "--repo", str(repo.path), "--path", "app.py"]
                     )
@@ -209,7 +210,8 @@ class TestCliValidationAndSecurity(unittest.TestCase):
 
             self.assertGreaterEqual(len(recorded_calls), 2)
             for cmd, env in recorded_calls:
-                self.assertEqual(cmd[:2], ["git", "--no-lazy-fetch"])
+                self.assertTrue(Path(cmd[0]).is_absolute(), f"Expected absolute git executable, got {cmd[0]!r}")
+                self.assertIn("--no-lazy-fetch", cmd[1:8])
                 self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
                 self.assertEqual(env.get("GCM_INTERACTIVE"), "never")
                 self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
@@ -305,28 +307,26 @@ class TestCliValidationAndSecurity(unittest.TestCase):
     def test_unsupported_no_lazy_fetch_fails_closed_without_retry(self) -> None:
         with TempGitRepo() as repo:
             with patch(
-                "agent_context_budget.git_tree.subprocess.run",
-                return_value=subprocess.CompletedProcess(
-                    ["git", "--no-lazy-fetch"],
-                    129,
-                    stdout=b"",
+                "agent_context_budget.git_tree.subprocess.Popen",
+                return_value=FakePopen(
+                    returncode=129,
                     stderr=b"unknown option `--no-lazy-fetch'",
                 ),
-            ) as mock_run:
+            ) as mock_popen:
                 code, _stdout, stderr = call_cli_main(["check", "--repo", str(repo.path)])
                 self.assertEqual(code, 2)
                 self.assertIn("--no-lazy-fetch", stderr)
-                self.assertEqual(mock_run.call_count, 1)
+                self.assertEqual(mock_popen.call_count, 1)
 
     def test_malformed_ls_tree_size_oid_and_bounded_sanitized_stderr(self) -> None:
         valid_oid = "a" * 40
         with TempGitRepo() as repo:
             # 1. Missing size '-' on regular blob
             with patch(
-                "agent_context_budget.git_tree.subprocess.run",
+                "agent_context_budget.git_tree.subprocess.Popen",
                 side_effect=[
-                    subprocess.CompletedProcess(["git"], 0, stdout=f"{valid_oid}\n".encode("ascii"), stderr=b""),
-                    subprocess.CompletedProcess(["git"], 0, stdout=f"100644 blob {valid_oid}       -\tAGENTS.md\0".encode("ascii"), stderr=b""),
+                    FakePopen(stdout=f"{valid_oid}\n".encode("ascii")),
+                    FakePopen(stdout=f"100644 blob {valid_oid}       -\tAGENTS.md\0".encode("ascii")),
                 ],
             ):
                 code, _out, err = call_cli_main(["check", "--repo", str(repo.path)])
@@ -335,10 +335,10 @@ class TestCliValidationAndSecurity(unittest.TestCase):
 
             # 2. Negative size -5 on regular blob
             with patch(
-                "agent_context_budget.git_tree.subprocess.run",
+                "agent_context_budget.git_tree.subprocess.Popen",
                 side_effect=[
-                    subprocess.CompletedProcess(["git"], 0, stdout=f"{valid_oid}\n".encode("ascii"), stderr=b""),
-                    subprocess.CompletedProcess(["git"], 0, stdout=f"100644 blob {valid_oid}      -5\tAGENTS.md\0".encode("ascii"), stderr=b""),
+                    FakePopen(stdout=f"{valid_oid}\n".encode("ascii")),
+                    FakePopen(stdout=f"100644 blob {valid_oid}      -5\tAGENTS.md\0".encode("ascii")),
                 ],
             ):
                 code, _out, err = call_cli_main(["check", "--repo", str(repo.path)])
@@ -347,10 +347,10 @@ class TestCliValidationAndSecurity(unittest.TestCase):
 
             # 3. Invalid OID in ls-tree
             with patch(
-                "agent_context_budget.git_tree.subprocess.run",
+                "agent_context_budget.git_tree.subprocess.Popen",
                 side_effect=[
-                    subprocess.CompletedProcess(["git"], 0, stdout=f"{valid_oid}\n".encode("ascii"), stderr=b""),
-                    subprocess.CompletedProcess(["git"], 0, stdout=b"100644 blob not_an_oid      10\tAGENTS.md\0", stderr=b""),
+                    FakePopen(stdout=f"{valid_oid}\n".encode("ascii")),
+                    FakePopen(stdout=b"100644 blob not_an_oid      10\tAGENTS.md\0"),
                 ],
             ):
                 code, _out, err = call_cli_main(["check", "--repo", str(repo.path)])
@@ -360,8 +360,8 @@ class TestCliValidationAndSecurity(unittest.TestCase):
             # 4. Long multi-line stderr with ANSI escapes is sanitized and bounded <= 310 chars
             long_ansi_err = ("\x1b[31mERROR\x1b[0m\n" + ("X" * 500)).encode("utf-8")
             with patch(
-                "agent_context_budget.git_tree.subprocess.run",
-                return_value=subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=long_ansi_err),
+                "agent_context_budget.git_tree.subprocess.Popen",
+                return_value=FakePopen(returncode=128, stderr=long_ansi_err),
             ):
                 code, _out, err = call_cli_main(["check", "--repo", str(repo.path)])
                 self.assertEqual(code, 2)

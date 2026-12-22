@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from tests.helpers import TempGitRepo, call_cli_main, parse_json_output
+from tests.helpers import FakePopen, TempGitRepo, call_cli_main, parse_json_output
 
 
 class TestCompareCommand(unittest.TestCase):
@@ -633,20 +633,18 @@ class TestCompareCommand(unittest.TestCase):
         ).encode("utf-8")
         ls_base = f"100644 blob {base_oid}      50\tAGENTS.md\0".encode("utf-8")
 
-        def fake_run(cmd, **_kwargs):
+        def fake_popen(cmd, **_kwargs):
             if "rev-parse" in cmd:
                 ref = cmd[-1]
                 oid = base_oid if ref.startswith("main") else head_oid
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{oid}\n".encode("ascii"), stderr=b"")
+                return FakePopen(stdout=f"{oid}\n".encode("ascii"))
             if "ls-tree" in cmd:
                 oid = cmd[-1]
-                return subprocess.CompletedProcess(
-                    cmd, 0, stdout=ls_base if oid == base_oid else ls_head, stderr=b""
-                )
+                return FakePopen(stdout=ls_base if oid == base_oid else ls_head)
             raise AssertionError(f"Unexpected git command: {cmd}")
 
         with TempGitRepo() as repo:
-            with patch("agent_context_budget.git_tree.subprocess.run", side_effect=fake_run):
+            with patch("agent_context_budget.git_tree.subprocess.Popen", side_effect=fake_popen):
                 code, out_txt, err_txt = call_cli_main(
                     [
                         "compare",

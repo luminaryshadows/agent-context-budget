@@ -216,3 +216,84 @@ def parse_json_output(stdout: str) -> dict:
     data = json.loads(stdout)
     assert data.get("schema_version") == 1, f"Unexpected schema_version: {data.get('schema_version')}"
     return data
+
+
+class FakePipe:
+    """Minimal binary pipe supporting chunked read(), optional OSError/blocking/after-chunk errors, and close()."""
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        read_error: str | None = None,
+        after_first_error: Exception | None = None,
+        block_event: object | None = None,
+    ) -> None:
+        self._buf = io.BytesIO(data)
+        self._read_error = read_error
+        self._after_first_error = after_first_error
+        self._block_event = block_event
+        self._reads = 0
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._block_event is not None:
+            self._block_event.wait(timeout=5.0)
+            return b""
+        if self._read_error is not None:
+            raise OSError(self._read_error)
+        if self.closed:
+            return b""
+        self._reads += 1
+        if self._reads > 1 and self._after_first_error is not None:
+            raise self._after_first_error
+        return self._buf.read(size)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakePopen:
+    """Minimal subprocess.Popen double for testing bounded capture and timeouts."""
+
+    def __init__(
+        self,
+        *,
+        returncode: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        hang: bool = False,
+        stdout_error: str | None = None,
+        stderr_error: str | None = None,
+        stdout_after_first_error: Exception | None = None,
+        stderr_after_first_error: Exception | None = None,
+        stdout_block_event: object | None = None,
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = FakePipe(
+            stdout,
+            read_error=stdout_error,
+            after_first_error=stdout_after_first_error,
+            block_event=stdout_block_event,
+        )
+        self.stderr = FakePipe(
+            stderr,
+            read_error=stderr_error,
+            after_first_error=stderr_after_first_error,
+        )
+        self._hang = hang
+        self.killed = False
+        self.terminated = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._hang and not self.killed:
+            raise subprocess.TimeoutExpired(cmd=["git"], timeout=timeout or 0.0)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = -15

@@ -4,13 +4,15 @@ on:
   push:
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -19,10 +21,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -35,18 +39,70 @@ jobs:
       - name: CLI help smoke check
         run: python -m agent_context_budget --help
 
-      - name: Build wheel, verify LICENSE, and smoke-test installed CLI outside source tree
+      - name: Validate packaging metadata and offline wheel smoke test
         shell: bash
+        env:
+          PIP_NO_INDEX: "1"
         run: |
           python - <<'PY'
-          import os, pathlib, subprocess, sys, tempfile, venv, zipfile
+          import importlib.util, os, pathlib, subprocess, sys, tempfile, tomllib, venv, zipfile
 
           repo_root = pathlib.Path.cwd()
+          pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["name"] == "agent-context-budget"
+          assert pyproject["project"]["dependencies"] == []
+          assert (repo_root / "LICENSE").is_file()
+
           with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
               tmp_path = pathlib.Path(tmp)
+              offline_env = os.environ.copy()
+              offline_env["PIP_NO_INDEX"] = "1"
+
+              build_venv_dir = tmp_path / "build_venv"
+              venv.create(build_venv_dir, with_pip=True)
+              build_bin = build_venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              build_py = str(build_bin / ("python.exe" if os.name == "nt" else "python"))
+              req_file = tmp_path / "build-requirements.txt"
+              req_file.write_text(
+                  "setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2\n",
+                  encoding="utf-8",
+              )
+              install_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIP_")}
+              install_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+              subprocess.run(
+                  [
+                      build_py,
+                      "-m",
+                      "pip",
+                      "install",
+                      "--isolated",
+                      "--index-url",
+                      "https://pypi.org/simple",
+                      "--require-hashes",
+                      "--no-deps",
+                      "--only-binary=:all:",
+                      "-r",
+                      str(req_file),
+                  ],
+                  env=install_env,
+                  check=True,
+              )
+
               dist_dir = tmp_path / "dist"
               subprocess.run(
-                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(dist_dir), str(repo_root)],
+                  [
+                      build_py,
+                      "-m",
+                      "pip",
+                      "wheel",
+                      "--no-build-isolation",
+                      "--no-deps",
+                      "--no-index",
+                      "--wheel-dir",
+                      str(dist_dir),
+                      str(repo_root),
+                  ],
+                  env=offline_env,
                   check=True,
               )
               wheels = list(dist_dir.glob("*.whl"))
@@ -63,7 +119,11 @@ jobs:
               bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
               venv_py = bin_dir / ("python.exe" if os.name == "nt" else "python")
               cli_exe = bin_dir / ("agent-context-budget.exe" if os.name == "nt" else "agent-context-budget")
-              subprocess.run([str(venv_py), "-m", "pip", "install", "--no-deps", str(wheels[0])], check=True)
+              subprocess.run(
+                  [str(venv_py), "-m", "pip", "install", "--no-deps", "--no-index", str(wheels[0])],
+                  env=offline_env,
+                  check=True,
+              )
 
               outside_dir = tmp_path / "outside"
               outside_dir.mkdir()
