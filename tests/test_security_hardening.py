@@ -50,6 +50,7 @@ class TestTrustedGitExecutable(unittest.TestCase):
         finally:
             remove_tree(temp_root)
 
+    @unittest.skipUnless(os.name == "nt", "Windows executable resolution requires native Windows paths")
     def test_windows_rejects_non_exe_and_unc_path_entries(self) -> None:
         temp_root = Path(tempfile.mkdtemp(prefix="acb_winpath_"))
         try:
@@ -59,10 +60,8 @@ class TestTrustedGitExecutable(unittest.TestCase):
             (bad_dir / "git.cmd").write_bytes(b"@echo bad\r\n")
             (bad_dir / "git").write_bytes(b"noext")
 
-            with patch.object(git_tree.os, "name", "nt"):
-                with patch.object(git_tree.os, "pathsep", ";"):
-                    with self.assertRaises(git_tree.GitError):
-                        git_tree.resolve_git_executable({"PATH": rf"\\server\share;{bad_dir}"})
+            with self.assertRaises(git_tree.GitError):
+                git_tree.resolve_git_executable({"PATH": rf"\\server\share;{bad_dir}"})
         finally:
             remove_tree(temp_root)
 
