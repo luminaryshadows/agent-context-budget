@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-context-budget"
+version = "0.1.0"
+description = "Dependency-free Git tree metadata CLI to audit nested AGENTS.md scope and instruction context-size regressions."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = []
+
+[project.scripts]
+agent-context-budget = "agent_context_budget.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_context_budget*"]

@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check Git version
+        run: git --version
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: CLI help smoke check
+        run: python -m agent_context_budget --help
+
+      - name: Build wheel, verify LICENSE, and smoke-test installed CLI outside source tree
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess, sys, tempfile, venv, zipfile
+
+          repo_root = pathlib.Path.cwd()
+          with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+              tmp_path = pathlib.Path(tmp)
+              dist_dir = tmp_path / "dist"
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(dist_dir), str(repo_root)],
+                  check=True,
+              )
+              wheels = list(dist_dir.glob("*.whl"))
+              assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+              with zipfile.ZipFile(wheels[0]) as zf:
+                  names = zf.namelist()
+                  assert any(
+                      n.endswith(".dist-info/licenses/LICENSE") or n.endswith(".dist-info/LICENSE")
+                      for n in names
+                  ), f"LICENSE missing from wheel: {names}"
+
+              venv_dir = tmp_path / "venv"
+              venv.create(venv_dir, with_pip=True)
+              bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              venv_py = bin_dir / ("python.exe" if os.name == "nt" else "python")
+              cli_exe = bin_dir / ("agent-context-budget.exe" if os.name == "nt" else "agent-context-budget")
+              subprocess.run([str(venv_py), "-m", "pip", "install", "--no-deps", str(wheels[0])], check=True)
+
+              outside_dir = tmp_path / "outside"
+              outside_dir.mkdir()
+              subprocess.run([str(cli_exe), "--version"], cwd=outside_dir, check=True)
+              subprocess.run([str(cli_exe), "--help"], cwd=outside_dir, check=True)
+
+              git_repo = tmp_path / "sample_repo"
+              git_repo.mkdir()
+              subprocess.run(["git", "init"], cwd=git_repo, check=True)
+              subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=git_repo, check=True)
+              subprocess.run(["git", "config", "user.name", "CI"], cwd=git_repo, check=True)
+              (git_repo / "AGENTS.md").write_text("hello\n", encoding="utf-8")
+              (git_repo / "app.py").write_text("print(1)\n", encoding="utf-8")
+              subprocess.run(["git", "add", "AGENTS.md", "app.py"], cwd=git_repo, check=True)
+              subprocess.run(["git", "commit", "-m", "init"], cwd=git_repo, check=True)
+
+              subprocess.run(
+                  [str(cli_exe), "check", "--repo", str(git_repo), "--ref", "HEAD", "--budget", "1024", "--path", "app.py"],
+                  cwd=outside_dir,
+                  check=True,
+              )
+          PY
